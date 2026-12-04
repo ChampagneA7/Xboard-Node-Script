@@ -20,7 +20,9 @@ command -v systemctl >/dev/null 2>&1 || die "当前系统没有 systemd，暂不
 
 tmp=""
 cleanup() {
-    [[ -n $tmp ]] && rm -f "$tmp"
+    if [[ -n $tmp ]]; then
+        rm -f "$tmp"
+    fi
 }
 trap cleanup EXIT
 

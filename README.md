@@ -10,7 +10,7 @@ n = Node
 s = Script
 ```
 
-脚本负责 Xboard-Node 的安装、升级、服务控制和状态检查，并提供可选的 SS2022 中转落地安装与更新流程。
+脚本负责 Xboard-Node 的安装、升级、服务控制和状态检查，并提供 TCP 调优、REALITY 域名检测、防火墙/P2P 防护和可选的 SS2022 中转流程。
 
 ## 安装
 
@@ -51,11 +51,12 @@ Xboard-Node-Script
 16. 更新 SS2022            xns relay update
 17. 更新管理脚本            xns update-script
 18. TCP 调优               xns tcp
-19. 端口白/黑名单          xns firewall
-20. 退出
+19. 防火墙 / P2P 防护       xns firewall
+20. REALITY 域名检测       xns sni
+21. 退出
 ```
 
-菜单编号也可以直接作为命令使用，例如 `xns 18`、`xns 19`。
+菜单编号也可以直接作为命令使用，例如 `xns 18`、`xns 19`、`xns 20`。
 
 ## TCP 调优
 
@@ -71,20 +72,68 @@ xns tcp
 export XBOARD_TCPFIT_URL="https://example.com/tcpfit.sh"
 ```
 
-## 端口白名单和黑名单
+## REALITY 域名检测
+
+```bash
+xns sni
+```
+
+菜单提供地区池测速、自定义域名四重体检，以及只输出最低延迟域名的模式。脚本每次运行都会从 `CatEacc/vps-linux-tuning` 获取最新版本，先执行语法和接口检查，再运行。
+
+```bash
+# 直接体检，0 通过，1 告警，2 下载或依赖错误
+xns sni addons.mozilla.org
+xns sni check addons.mozilla.org
+
+# 只输出域名，适合脚本赋值
+BEST_SNI=$(xns sni --best)
+```
+
+`--best` 的下载和缓存提示全部写入 stderr，stdout 只保留域名。最近一次通过校验的版本缓存在：
+
+```text
+/var/cache/xboard-node-script/upstream/vps-linux-tuning/sni-check.sh
+```
+
+上游暂时不可用时会回退到该缓存。可通过环境变量覆盖来源：
+
+```bash
+export XBOARD_SNI_CHECK_URL="https://example.com/sni-check.sh"
+export XBOARD_UPSTREAM_CACHE_ROOT="/var/cache/xboard-node-script/upstream"
+```
+
+## 防火墙与 P2P
 
 ```bash
 xns firewall
 ```
 
-端口策略会自动适配当前系统防火墙，支持 UFW、firewalld、nftables 和 iptables。默认优先使用已启用的 UFW/firewalld，再回退到 nftables/iptables。
+防火墙菜单统一管理入站端口白名单、黑名单和 BT/P2P 出站封禁，支持 UFW、firewalld、nftables 和 iptables。P2P 不再使用独立的上游防火墙链，而是与入站策略共用状态、后端和清理流程。
 
-- UFW：写入 `before.rules` / `before6.rules` 的独立高优先级链，并随 UFW 原生持久化。
-- firewalld：使用高优先级 rich rule，并随 firewalld 原生持久化（需要 firewalld 0.9 及以上）。
-- nftables：使用独立的 `inet xns_ports` 表，附带开机 systemd 服务。
-- iptables：使用独立的 `XNS_PORTS` 链，附带开机 systemd 服务。
+入站策略：
 
-该功能只增加自己的策略，不会删除现有放行规则。
+- UFW：写入 `before.rules` / `before6.rules` 的高优先级 `XNS_UFW_PORTS` 链。
+- firewalld：使用高优先级 rich rule，需要 firewalld 0.9 及以上。
+- nftables：使用 `inet xns_ports` 表的 `input` 链。
+- iptables：使用 `XNS_PORTS` 链。
+
+P2P 策略：
+
+- nftables：在同一 `inet xns_ports` 表中增加 `output` 和 `forward` 链。
+- iptables：在同一个持久化辅助脚本中增加 `XNS_P2P` 链。
+- UFW：在 `before.rules` / `before6.rules` 中增加持久化 `XNS_P2P` 链，UFW reload 后仍然存在。
+- firewalld：使用永久 direct rule，作用于 IPv4/IPv6 的 `OUTPUT` 和 `FORWARD`。
+
+默认封禁：
+
+```text
+6881-6999/tcp
+6881-6999/udp
+51413/tcp
+51413/udp
+```
+
+如果 UFW 和 firewalld 都未启用，P2P 自动优先使用 nftables，不会为了开启 P2P 而顺带启用 UFW。
 
 常用命令：
 
@@ -93,19 +142,30 @@ xns firewall status
 xns firewall list
 xns firewall whitelist --ports 80,443
 xns firewall blacklist --ports 52
+xns firewall p2p status
+xns firewall p2p enable --yes
+xns firewall p2p disable --yes
 xns firewall clear
+xns firewall reset --all
+
+# 快捷别名
+xns bt
 ```
 
-菜单中的 `1` 可以直接查看当前白名单或黑名单列表，也可以随时运行 `xns firewall list`。
+`xns firewall clear` 只清除入站白名单/黑名单，并保留 P2P 封禁。`xns firewall reset --all` 清除本脚本创建的全部防火墙策略。
+
+菜单中的 `1` 可以直接查看入站列表，`5` 进入 P2P 菜单，也可以随时运行 `xns firewall list`。
 
 数字操作流程：
 
 ```text
 xns 19
-→ 1 查看列表
+→ 1 查看入站列表
 → 2 设置白名单
 → 3 设置黑名单
-→ 4 清除策略
+→ 4 清除入站策略
+→ 5 BT / P2P 封禁
+→ 6 清除全部 XNS 防火墙策略
 → 0 返回主菜单
 ```
 
@@ -114,6 +174,8 @@ xns 19
 ```bash
 xns firewall whitelist --ports 80,443 --backend ufw --yes
 xns firewall blacklist --ports 52 --backend iptables --yes
+xns firewall p2p enable --backend nftables --yes
+xns firewall p2p enable --ports 6881-6999,51413 --yes
 ```
 
 可用后端为 `auto`、`ufw`、`firewalld`、`nftables`、`iptables`。
@@ -126,9 +188,13 @@ xns firewall blacklist --ports 52 --backend iptables --yes
 1000-2000/tcp   端口范围
 ```
 
-白名单只放行列出的端口，并自动保留 `22/TCP` 和当前 SSH 端口，避免远程连接被锁死。黑名单禁止列出的端口，且不允许包含 `22/TCP` 或当前 SSH 端口。清除策略后会删除独立规则并恢复原有 UFW/firewalld 行为。
+白名单只放行列出的端口，并自动保留 `22/TCP` 和当前 SSH 端口，避免远程连接被锁死。黑名单禁止列出的端口，且不允许包含 `22/TCP` 或当前 SSH 端口。
 
-UFW 和 firewalld 使用其原生持久化机制；nftables 和 iptables 使用 `xns-firewall.service` 在开机时恢复。
+P2P 封禁作用于 `OUTPUT` 和 `FORWARD`，并跳过本机回环流量。它只能拦截常见 P2P 端口，不能识别加密或隧道内的全部 BitTorrent 流量；严格场景仍需在 sing-box/Xray 路由层配置 `bittorrent` 拦截。
+
+入站策略和 P2P 策略必须使用同一后端。切换后端前需要先执行 `xns firewall p2p disable`。
+
+UFW 和 firewalld 使用其原生持久化机制；nftables 和 iptables 使用同一个 `xns-firewall.service` 在开机时恢复入站与 P2P 规则。
 
 ## SS2022 中转
 

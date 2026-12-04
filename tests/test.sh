@@ -29,6 +29,7 @@ export XBOARD_SS2022_VERSION_FILE="${TEST_ROOT}/ss-rust-version"
 export XBOARD_SS2022_CONFIG="${TEST_ROOT}/ss-rust/config.json"
 export XBOARD_FIREWALL_ROOT="${TEST_ROOT}/firewall"
 export XBOARD_FIREWALL_SERVICE_FILE="${TEST_ROOT}/xns-firewall.service"
+export XBOARD_UPSTREAM_CACHE_ROOT="${TEST_ROOT}/upstream"
 
 # shellcheck disable=SC1090
 source "$SCRIPT"
@@ -210,13 +211,132 @@ tcpfit_output=$(cmd_tcp_tune probe) || fail "TCP tuning wrapper"
 [[ $(cat "$tcpfit_url_file") == "https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh" ]] \
     || fail "TCP tuning URL"
 
+sni_url_file="${TEST_ROOT}/sni-url"
+fetch_file() {
+    local url=$1 output=$2
+    printf '%s\n' "$url" >"$sni_url_file"
+    cat >"$output" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --help)
+        printf '%s\n' 'usage: sni-check.sh <domain>' '  --best'
+        ;;
+    --best)
+        printf '%s\n' 'addons.mozilla.org'
+        ;;
+    warn.example)
+        printf '%s\n' 'WARN|test'
+        exit 1
+        ;;
+    *)
+        printf 'checked:%s\n' "${1:-}"
+        ;;
+esac
+EOF
+}
+sni_best=$(cmd_sni --best 2>"${TEST_ROOT}/sni-stderr") || fail "SNI best"
+[[ $sni_best == "addons.mozilla.org" ]] || fail "SNI best output is not clean"
+grep -q '^https://raw.githubusercontent.com/CatEacc/vps-linux-tuning/main/sni-check.sh?' \
+    "$sni_url_file" || fail "SNI source URL"
+[[ -s "${XBOARD_UPSTREAM_CACHE_ROOT}/vps-linux-tuning/sni-check.sh" ]] \
+    || fail "SNI script cache"
+sni_domain=$(cmd_sni addons.mozilla.org 2>/dev/null) || fail "SNI domain check"
+[[ $sni_domain == "checked:addons.mozilla.org" ]] || fail "SNI domain arguments"
+if cmd_sni warn.example >/dev/null 2>&1; then
+    fail "SNI warning exit code"
+fi
+fetch_file() {
+    printf '%s\n' 'not a valid script' >"$2"
+}
+sni_cached=$(cmd_sni --best 2>/dev/null) || fail "SNI broken-upstream cache fallback"
+[[ $sni_cached == "addons.mozilla.org" ]] || fail "SNI cache fallback output"
+
+ufw_p2p=$(firewall_ufw_p2p_text "$P2P_DEFAULT_PORTS")
+grep -q -- "-A ufw-before-output -j XNS_P2P" <<<"$ufw_p2p" \
+    || fail "UFW P2P output jump"
+grep -q -- "-A ufw-before-forward -j XNS_P2P" <<<"$ufw_p2p" \
+    || fail "UFW P2P forward jump"
+grep -q -- '-p tcp --dport 6881:6999 -j DROP' <<<"$ufw_p2p" \
+    || fail "UFW P2P TCP range"
+ufw6_p2p=$(firewall_ufw_p2p_text "$P2P_DEFAULT_PORTS" ufw6-before-output ufw6-before-forward)
+grep -q -- "-A ufw6-before-output -j XNS_P2P" <<<"$ufw6_p2p" \
+    || fail "UFW IPv6 P2P output jump"
+
+nft_p2p=$(firewall_rules_text "" "" "$P2P_DEFAULT_PORTS") || fail "NFT P2P rules"
+grep -q 'chain output' <<<"$nft_p2p" || fail "NFT P2P output chain"
+grep -q 'chain forward' <<<"$nft_p2p" || fail "NFT P2P forward chain"
+grep -q 'udp dport 51413 counter drop' <<<"$nft_p2p" \
+    || fail "NFT P2P port rule"
+
+iptables_p2p=$(firewall_iptables_helper_text "" "" "$P2P_DEFAULT_PORTS") \
+    || fail "iptables P2P helper"
+bash -n <<<"$iptables_p2p" || fail "iptables P2P helper syntax"
+grep -q -- '-I OUTPUT 1 -j XNS_P2P' <<<"$iptables_p2p" \
+    || fail "iptables P2P output jump"
+grep -q -- '-I FORWARD 1 -j XNS_P2P' <<<"$iptables_p2p" \
+    || fail "iptables P2P forward jump"
+
+mkdir -p "$XBOARD_FIREWALL_ROOT"
+cat >"${XBOARD_FIREWALL_ROOT}/p2p.conf" <<'EOF'
+XNS_P2P_ENABLED=1
+XNS_P2P_BACKEND='nftables'
+XNS_P2P_PORTS='6881-6999/tcp,51413/udp'
+XNS_P2P_UPDATED_AT='2026-12-04T00:00:00Z'
+EOF
+firewall_load_p2p_policy || fail "load P2P policy"
+[[ $XNS_P2P_BACKEND == "nftables" ]] || fail "P2P backend state"
+[[ $XNS_P2P_PORTS == "6881-6999/tcp,51413/udp" ]] || fail "P2P ports state"
+rm -f "${XBOARD_FIREWALL_ROOT}/p2p.conf"
+
+nft() {
+    case "$*" in
+        "list chain inet xns_ports output"|"list chain inet xns_ports forward")
+            printf '%s\n' 'tcp dport 51413 counter packets 1 bytes 40 drop'
+            ;;
+        *) return 1 ;;
+    esac
+}
+firewall_nft_p2p_active || fail "nft P2P active detection"
+nft() {
+    case "$*" in
+        "list chain inet xns_ports output"|"list chain inet xns_ports forward")
+            printf '%s\n' 'tcp dport 51413 counter packets 0 bytes 0 accept'
+            ;;
+        *) return 1 ;;
+    esac
+}
+if firewall_nft_p2p_active; then
+    fail "nft P2P active without DROP"
+fi
+unset -f nft
+
+firewall-cmd() {
+    if [[ $* == "--direct --get-all-rules" ]]; then
+        cat <<'EOF'
+ipv4 filter XNS_P2P 0 -p tcp --dport 51413 -j DROP
+ipv4 filter OUTPUT 0 -j XNS_P2P
+ipv4 filter FORWARD 0 -j XNS_P2P
+ipv6 filter XNS_P2P 0 -p tcp --dport 51413 -j DROP
+ipv6 filter OUTPUT 0 -j XNS_P2P
+ipv6 filter FORWARD 0 -j XNS_P2P
+EOF
+        return 0
+    fi
+    return 1
+}
+firewall_firewalld_p2p_active || fail "firewalld P2P active detection"
+unset -f firewall-cmd
+
 firewall_help_output=$(cmd_firewall help) || fail "firewall help"
 grep -q 'xns firewall whitelist' <<<"$firewall_help_output" || fail "firewall whitelist help"
 grep -q 'xns firewall blacklist' <<<"$firewall_help_output" || fail "firewall blacklist help"
 grep -q 'xns firewall list' <<<"$firewall_help_output" || fail "firewall list help"
+grep -q 'xns firewall p2p enable' <<<"$firewall_help_output" || fail "firewall P2P help"
 grep -q -- '--backend' <<<"$firewall_help_output" || fail "firewall backend help"
 numeric_firewall_help=$(main 19 help) || fail "numeric firewall shortcut"
 grep -q 'xns firewall clear' <<<"$numeric_firewall_help" || fail "numeric firewall output"
+numeric_sni_help=$(main 20 help) || fail "numeric SNI shortcut"
+grep -q 'xns sni --best' <<<"$numeric_sni_help" || fail "numeric SNI output"
 
 mkdir -p "$XBOARD_FIREWALL_ROOT"
 cat >"${XBOARD_FIREWALL_ROOT}/policy.conf" <<'EOF'
@@ -278,12 +398,14 @@ grep -q '16.*relay update' <<<"$menu_output" || fail "relay update menu item mis
 grep -q '17.*update-script' <<<"$menu_output" || fail "update-script menu item missing"
 grep -q '18.*TCP 调优' <<<"$menu_output" || fail "TCP menu item missing"
 grep -q '19.*firewall' <<<"$menu_output" || fail "firewall menu item missing"
-grep -q '20.*退出' <<<"$menu_output" || fail "exit menu item missing"
+grep -q '20.*sni' <<<"$menu_output" || fail "SNI menu item missing"
+grep -q '21.*退出' <<<"$menu_output" || fail "exit menu item missing"
 
 help_output=$(bash "$SCRIPT" help)
 grep -q 'update-script' <<<"$help_output" || fail "update-script help entry missing"
 grep -q 'xns relay' <<<"$help_output" || fail "relay help entry missing"
 grep -q 'xns tcp' <<<"$help_output" || fail "TCP help entry missing"
+grep -q 'xns sni' <<<"$help_output" || fail "SNI help entry missing"
 grep -q 'xns firewall' <<<"$help_output" || fail "firewall help entry missing"
 
 # Installation still invokes the official installer with the selected mode.
