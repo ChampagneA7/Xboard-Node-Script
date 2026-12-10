@@ -2,7 +2,7 @@
 set -uo pipefail
 
 SCRIPT_NAME="Xboard-Node-Script"
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.4.1"
 SCRIPT_RAW_BASE="${XBOARD_SCRIPT_RAW_BASE:-https://raw.githubusercontent.com/ChampagneA7/Xboard-Node-Script/main}"
 OFFICIAL_INSTALL_URL="${XBOARD_NODE_INSTALL_URL:-https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh}"
 SS2022_INSTALL_URL="${XBOARD_SS2022_INSTALL_URL:-https://raw.githubusercontent.com/yahuisme/ss-2022/main/install.sh}"
@@ -11,6 +11,8 @@ SNI_CHECK_URL="${XBOARD_SNI_CHECK_URL:-https://raw.githubusercontent.com/CatEacc
 
 XBOARD_ROOT="${XBOARD_ROOT:-/etc/xboard-node}"
 XBOARD_CONFIG="${XBOARD_CONFIG:-${XBOARD_ROOT}/config.yml}"
+XBOARD_IPV4_CONFIG="${XBOARD_ROOT}/singbox-ipv4.json"
+XBOARD_NETWORK_POLICY_FILE="${XBOARD_ROOT}/network.conf"
 XBOARD_SERVICE="${XBOARD_SERVICE:-xboard-node.service}"
 XBOARD_BIN="${XBOARD_BIN:-/usr/local/bin/xboard-node}"
 XBCTL_BIN="${XBCTL_BIN:-/usr/local/bin/xbctl}"
@@ -20,6 +22,8 @@ RELAY_TRANSIT_PROFILE="${RELAY_ROOT}/transit.env"
 RELAY_DEFAULT_PORT="8388"
 RELAY_DEFAULT_METHOD="2022-blake3-aes-128-gcm"
 RELAY_DEFAULT_TAG="landing-ss2022"
+RELAY_TCP_ONLY="${XBOARD_RELAY_TCP_ONLY:-1}"
+RELAY_IPV4_ONLY="${XBOARD_RELAY_IPV4_ONLY:-1}"
 SS2022_SERVICE="${XBOARD_SS2022_SERVICE:-ss-rust}"
 SS2022_BIN="${XBOARD_SS2022_BIN:-/usr/local/bin/ss-rust}"
 SS2022_CONFIG="${XBOARD_SS2022_CONFIG:-/etc/ss-rust/config.json}"
@@ -28,6 +32,7 @@ SS2022_RELEASE_API="${XBOARD_SS2022_RELEASE_API:-https://api.github.com/repos/sh
 FIREWALL_ROOT="${XBOARD_FIREWALL_ROOT:-/etc/xboard-node/firewall}"
 FIREWALL_POLICY_FILE="${FIREWALL_ROOT}/policy.conf"
 FIREWALL_P2P_POLICY_FILE="${FIREWALL_ROOT}/p2p.conf"
+FIREWALL_RELAY_POLICY_FILE="${FIREWALL_ROOT}/relay.conf"
 FIREWALL_RULES_FILE="${FIREWALL_ROOT}/rules.nft"
 FIREWALL_IPTABLES_HELPER="${FIREWALL_ROOT}/apply-iptables.sh"
 FIREWALL_SERVICE="xns-firewall.service"
@@ -40,6 +45,9 @@ UFW_BLOCK_END="# END XNS PORT POLICY"
 UFW_CHAIN_BEGIN="# BEGIN XNS PORT CHAIN"
 UFW_CHAIN_END="# END XNS PORT CHAIN"
 UFW_CHAIN_NAME="XNS_UFW_PORTS"
+UFW_RELAY_BEGIN="# BEGIN XNS RELAY POLICY"
+UFW_RELAY_END="# END XNS RELAY POLICY"
+UFW_RELAY_CHAIN_NAME="XNS_UFW_RELAY"
 UFW_P2P_BEGIN="# BEGIN XNS P2P POLICY"
 UFW_P2P_END="# END XNS P2P POLICY"
 P2P_CHAIN_NAME="XNS_P2P"
@@ -47,6 +55,8 @@ P2P_DEFAULT_PORTS="6881-6999/tcp,6881-6999/udp,51413/tcp,51413/udp"
 FIREWALL_SSH_FALLBACK_PORT="22"
 FIREWALL_FIREWALLD_ALLOW_PRIORITY="-31999"
 FIREWALL_FIREWALLD_DROP_PRIORITY="-31998"
+FIREWALL_FIREWALLD_RELAY_PRIORITY="-32000"
+FIREWALL_FIREWALLD_RELAY_DROP_PRIORITY="-32001"
 
 if [[ -n ${XBOARD_UPSTREAM_CACHE_ROOT:-} ]]; then
     UPSTREAM_CACHE_ROOT=$XBOARD_UPSTREAM_CACHE_ROOT
@@ -231,6 +241,301 @@ xboard_installed() {
     [[ -f $XBOARD_CONFIG || -x $XBOARD_BIN ]]
 }
 
+xboard_network_policy() {
+    if grep -Fq "custom_config: ${XBOARD_IPV4_CONFIG}" "$XBOARD_CONFIG" 2>/dev/null; then
+        printf 'ipv4'
+    else
+        printf 'dual'
+    fi
+}
+
+xboard_apply_custom_config_path() {
+    local source=$1 destination=$2 custom_path=$XBOARD_IPV4_CONFIG
+
+    if grep -Eq '^[[:space:]]*custom_config:' "$source"; then
+        if grep -Fq "custom_config: ${custom_path}" "$source"; then
+            cp -p "$source" "$destination"
+            return
+        fi
+        log_error "检测到已有其他 custom_config，拒绝覆盖：$(grep -E '^[[:space:]]*custom_config:' "$source" | head -n 1)"
+        return 1
+    fi
+    awk -v path="$custom_path" '
+        function indent(line) {
+            match(line, /[^ ]/)
+            return RSTART ? RSTART - 1 : 0
+        }
+        function spaces(count, value, i) {
+            value = ""
+            for (i = 0; i < count; i++) value = value " "
+            return value
+        }
+        BEGIN { in_kernel = 0; inserted = 0; kernel_indent = 0 }
+        {
+            line = $0
+            if (!in_kernel && line ~ /^[ ]*kernel:[ ]*$/) {
+                in_kernel = 1
+                inserted = 0
+                kernel_indent = indent(line)
+                print
+                next
+            }
+            if (in_kernel) {
+                line_indent = indent(line)
+                if (line !~ /^[ ]*$/ && line !~ /^[ ]*#/ && line_indent <= kernel_indent) {
+                    if (!inserted) {
+                        print spaces(kernel_indent + 2) "custom_config: " path
+                        inserted = 1
+                    }
+                    in_kernel = 0
+                }
+            }
+            print
+        }
+        END {
+            if (in_kernel && !inserted) {
+                print spaces(kernel_indent + 2) "custom_config: " path
+            }
+        }
+    ' "$source" >"$destination"
+    if ! grep -Fq "custom_config: ${custom_path}" "$destination"; then
+        log_error "未找到可写入 custom_config 的 kernel 配置块。"
+        return 1
+    fi
+}
+
+xboard_remove_custom_config_path() {
+    local source=$1 destination=$2 custom_path=$XBOARD_IPV4_CONFIG
+
+    awk -v path="$custom_path" '
+        $0 !~ /^[ ]*custom_config:[ ]*/ || index($0, path) == 0 { print }
+    ' "$source" >"$destination"
+}
+
+xboard_write_ipv4_config() {
+    local tmp
+
+    mkdir -p "$XBOARD_ROOT" || return 1
+    chmod 0700 "$XBOARD_ROOT" 2>/dev/null || true
+    tmp=$(mktemp "${XBOARD_IPV4_CONFIG}.XXXXXX") || return 1
+    cat >"$tmp" <<'EOF'
+{
+  "dns": {
+    "servers": [
+      {
+        "type": "https",
+        "tag": "dns-ipv4",
+        "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query"
+      }
+    ],
+    "final": "dns-ipv4",
+    "strategy": "ipv4_only"
+  }
+}
+EOF
+    chmod 0600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    mv -f "$tmp" "$XBOARD_IPV4_CONFIG"
+}
+
+xboard_write_network_policy() {
+    local policy=$1 tmp
+
+    tmp=$(mktemp "${XBOARD_NETWORK_POLICY_FILE}.XXXXXX") || return 1
+    {
+        printf 'XNS_NETWORK_POLICY=%q\n' "$policy"
+        printf 'XNS_NETWORK_UPDATED_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } >"$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    chmod 0600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    mv -f "$tmp" "$XBOARD_NETWORK_POLICY_FILE"
+}
+
+xboard_restore_optional_file() {
+    local backup=$1 target=$2 existed=$3
+
+    if ((existed == 1)); then
+        cp -p "$backup" "$target"
+    else
+        rm -f "$target"
+    fi
+}
+
+xboard_enable_ipv4() {
+    local restart=${1:-1} backup timestamp tmp
+    local had_ipv4_config=0 had_policy=0 ipv4_backup="" policy_backup=""
+
+    xboard_installed || {
+        log_error "Xboard-Node 尚未安装。"
+        return 1
+    }
+    [[ -f $XBOARD_CONFIG ]] || {
+        log_error "找不到 ${XBOARD_CONFIG}。"
+        return 1
+    }
+    if ! grep -Eq '^[[:space:]]*type:[[:space:]]*singbox[[:space:]]*$' "$XBOARD_CONFIG"; then
+        log_error "IPv4 策略当前只支持 sing-box 内核。"
+        return 1
+    fi
+    if [[ -f $XBOARD_IPV4_CONFIG ]]; then
+        had_ipv4_config=1
+        ipv4_backup=$(mktemp "${TMPDIR:-/tmp}/xns-ipv4-config.XXXXXX") || return 1
+        cp -p "$XBOARD_IPV4_CONFIG" "$ipv4_backup" || {
+            rm -f "$ipv4_backup"
+            return 1
+        }
+    fi
+    if [[ -f $XBOARD_NETWORK_POLICY_FILE ]]; then
+        had_policy=1
+        policy_backup=$(mktemp "${TMPDIR:-/tmp}/xns-network-policy.XXXXXX") || {
+            rm -f "$ipv4_backup"
+            return 1
+        }
+        cp -p "$XBOARD_NETWORK_POLICY_FILE" "$policy_backup" || {
+            rm -f "$ipv4_backup" "$policy_backup"
+            return 1
+        }
+    fi
+    timestamp=$(date +%Y%m%d%H%M%S)
+    mkdir -p "${XBOARD_ROOT}/backups" || {
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    }
+    backup="${XBOARD_ROOT}/backups/config.yml.ipv4-${timestamp}"
+    cp -p "$XBOARD_CONFIG" "$backup" || {
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    }
+    tmp=$(mktemp "${XBOARD_CONFIG}.ipv4.XXXXXX") || {
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    }
+    if ! xboard_write_ipv4_config \
+        || ! xboard_apply_custom_config_path "$backup" "$tmp"; then
+        rm -f "$tmp"
+        xboard_restore_optional_file "$ipv4_backup" "$XBOARD_IPV4_CONFIG" "$had_ipv4_config" || true
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    fi
+    chmod --reference="$XBOARD_CONFIG" "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+    if ! mv -f "$tmp" "$XBOARD_CONFIG"; then
+        xboard_restore_optional_file "$ipv4_backup" "$XBOARD_IPV4_CONFIG" "$had_ipv4_config" || true
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    fi
+    if ! xboard_write_network_policy ipv4; then
+        cp -p "$backup" "$XBOARD_CONFIG"
+        xboard_restore_optional_file "$ipv4_backup" "$XBOARD_IPV4_CONFIG" "$had_ipv4_config" || true
+        xboard_restore_optional_file "$policy_backup" "$XBOARD_NETWORK_POLICY_FILE" "$had_policy" || true
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    fi
+    if ((restart == 1)); then
+        if ! cmd_restart; then
+            cp -p "$backup" "$XBOARD_CONFIG"
+            xboard_restore_optional_file "$ipv4_backup" "$XBOARD_IPV4_CONFIG" "$had_ipv4_config" || true
+            xboard_restore_optional_file "$policy_backup" "$XBOARD_NETWORK_POLICY_FILE" "$had_policy" || true
+            log_warn "IPv4 策略启动验证失败，已恢复原配置。"
+            cmd_restart >/dev/null 2>&1 || true
+            rm -f "$ipv4_backup" "$policy_backup"
+            return 1
+        fi
+    fi
+    rm -f "$ipv4_backup" "$policy_backup"
+    log_ok "已启用 sing-box IPv4-only DNS 策略。"
+}
+
+xboard_disable_ipv4() {
+    local restart=${1:-1} backup timestamp tmp
+    local had_ipv4_config=0 had_policy=0 ipv4_backup="" policy_backup=""
+
+    xboard_installed || {
+        log_error "Xboard-Node 尚未安装。"
+        return 1
+    }
+    [[ -f $XBOARD_CONFIG ]] || return 0
+    if [[ -f $XBOARD_IPV4_CONFIG ]]; then
+        had_ipv4_config=1
+        ipv4_backup=$(mktemp "${TMPDIR:-/tmp}/xns-ipv4-config.XXXXXX") || return 1
+        cp -p "$XBOARD_IPV4_CONFIG" "$ipv4_backup" || {
+            rm -f "$ipv4_backup"
+            return 1
+        }
+    fi
+    if [[ -f $XBOARD_NETWORK_POLICY_FILE ]]; then
+        had_policy=1
+        policy_backup=$(mktemp "${TMPDIR:-/tmp}/xns-network-policy.XXXXXX") || {
+            rm -f "$ipv4_backup"
+            return 1
+        }
+        cp -p "$XBOARD_NETWORK_POLICY_FILE" "$policy_backup" || {
+            rm -f "$ipv4_backup" "$policy_backup"
+            return 1
+        }
+    fi
+    timestamp=$(date +%Y%m%d%H%M%S)
+    mkdir -p "${XBOARD_ROOT}/backups" || {
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    }
+    backup="${XBOARD_ROOT}/backups/config.yml-dual-${timestamp}"
+    cp -p "$XBOARD_CONFIG" "$backup" || {
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    }
+    tmp=$(mktemp "${XBOARD_CONFIG}.dual.XXXXXX") || {
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    }
+    if ! xboard_remove_custom_config_path "$XBOARD_CONFIG" "$tmp"; then
+        rm -f "$tmp"
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    fi
+    chmod --reference="$XBOARD_CONFIG" "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+    if ! mv -f "$tmp" "$XBOARD_CONFIG"; then
+        rm -f "$ipv4_backup" "$policy_backup"
+        return 1
+    fi
+    rm -f "$XBOARD_IPV4_CONFIG" "$XBOARD_NETWORK_POLICY_FILE"
+    if ((restart == 1)); then
+        if ! cmd_restart; then
+            cp -p "$backup" "$XBOARD_CONFIG"
+            xboard_restore_optional_file "$ipv4_backup" "$XBOARD_IPV4_CONFIG" "$had_ipv4_config" || true
+            xboard_restore_optional_file "$policy_backup" "$XBOARD_NETWORK_POLICY_FILE" "$had_policy" || true
+            log_warn "双栈策略启动验证失败，已恢复原配置。"
+            cmd_restart >/dev/null 2>&1 || true
+            rm -f "$ipv4_backup" "$policy_backup"
+            return 1
+        fi
+    fi
+    rm -f "$ipv4_backup" "$policy_backup"
+    log_ok "已恢复 IPv4 + IPv6 双栈策略。"
+}
+
+xboard_show_ipv4_status() {
+    local policy
+
+    policy=$(xboard_network_policy)
+    printf '网络出站策略: %s\n' "$policy"
+    if [[ $policy == "ipv4" ]]; then
+        printf 'DNS: ipv4_only（AAAA 不参与连接）\n'
+        printf '配置: %s\n' "$XBOARD_IPV4_CONFIG"
+    else
+        printf 'DNS: 双栈（由上游解析决定）\n'
+    fi
+    [[ -f $XBOARD_NETWORK_POLICY_FILE ]] && grep -E '^XNS_NETWORK_' "$XBOARD_NETWORK_POLICY_FILE"
+}
+
 run_official_installer() {
     local tmp
     local result
@@ -391,11 +696,27 @@ choose_mode() {
 
 cmd_install() {
     local panel="" token="" mode="" machine_id="" node_id="" node_type=""
-    local kernel="singbox" health_port=65530 force=0
+    local kernel="singbox" health_port=65530 force=0 network_policy=""
 
     require_root
     require_linux_systemd
     check_platform
+
+    while (($# > 0)); do
+        case "$1" in
+            --ipv4|--ipv4-only)
+                network_policy="ipv4"
+                shift
+                ;;
+            --dual|--ipv4-ipv6)
+                network_policy="dual"
+                shift
+                ;;
+            *)
+                die "未知安装参数：$1"
+                ;;
+        esac
+    done
 
     prompt_value panel "面板地址" ""
     [[ -n $panel ]] || die "面板地址不能为空。"
@@ -420,6 +741,21 @@ cmd_install() {
     esac
     prompt_value health_port "健康检查端口" "$health_port"
     is_port "$health_port" || die "健康检查端口必须在 0-65535 之间。"
+    if [[ -z $network_policy ]]; then
+        printf '%s\n' "网络出站策略：" >&2
+        printf '%s\n' "  1. 仅 IPv4（推荐，避免不可用 IPv6 导致延迟测试超时）" >&2
+        printf '%s\n' "  2. IPv4 + IPv6 双栈" >&2
+        prompt_value network_policy "网络策略" "1"
+        case "$network_policy" in
+            1|ipv4|IPV4) network_policy="ipv4" ;;
+            2|dual|DUAL) network_policy="dual" ;;
+            *) die "网络策略无效：${network_policy}" ;;
+        esac
+    fi
+    if [[ $network_policy == "ipv4" && $kernel != "singbox" ]]; then
+        log_warn "IPv4-only 策略当前只支持 sing-box，xray 将使用双栈。"
+        network_policy="dual"
+    fi
     xboard_installed && force=1
     local args=(install --mode "$mode" --panel "$panel" --token "$token" --kernel "$kernel" --health-port "$health_port" --yes)
     [[ $force -eq 1 ]] && args+=(--force-reconfigure)
@@ -430,8 +766,61 @@ cmd_install() {
         [[ -n $node_type ]] && args+=(--node-type "$node_type")
     fi
     run_official_installer "${args[@]}" || die "安装失败。"
+    if [[ $network_policy == "ipv4" ]]; then
+        xboard_enable_ipv4 1 || die "写入 IPv4-only 策略失败。"
+    else
+        xboard_disable_ipv4 1 || die "清理旧 IPv4-only 策略失败。"
+    fi
     start_xboard || die "安装完成，但开机自启或启动验证失败。"
     log_ok "Xboard-Node 安装完成，开机自启和启动验证已通过。"
+}
+
+cmd_ipv4() {
+    local action=${1:-menu} choice
+
+    require_root
+    require_linux_systemd
+    [[ $# -gt 0 ]] && shift
+    case "$action" in
+        status|show)
+            require_root
+            xboard_show_ipv4_status
+            ;;
+        on|enable|ipv4)
+            xboard_enable_ipv4 1
+            ;;
+        off|disable|dual)
+            xboard_disable_ipv4 1
+            ;;
+        help|--help|-h)
+            cat <<'EOF'
+用法:
+  xns ipv4 status             查看当前出站网络策略
+  xns ipv4 on                 仅使用 IPv4（ipv4_only DNS）
+  xns ipv4 off                恢复 IPv4 + IPv6 双栈
+EOF
+            ;;
+        menu)
+            while true; do
+                xboard_show_ipv4_status
+                printf '\n%s\n' '网络出站策略：'
+                printf '%s\n' '  1. 仅使用 IPv4（推荐）'
+                printf '%s\n' '  2. 恢复 IPv4 + IPv6 双栈'
+                printf '%s\n' '  0. 返回主菜单'
+                choice=$(read_line "请输入选择 [0-2]: ")
+                case "$choice" in
+                    1) xboard_enable_ipv4 1 ;;
+                    2) xboard_disable_ipv4 1 ;;
+                    0|q|Q|exit|quit) return 0 ;;
+                    *) log_warn "请输入正确的数字 [0-2]。" ;;
+                esac
+                read_line "按回车返回 IPv4 设置菜单..." >/dev/null
+            done
+            ;;
+        *)
+            die "未知 IPv4 操作：${action}"
+            ;;
+    esac
 }
 
 cmd_start() {
@@ -778,6 +1167,98 @@ firewall_load_p2p_policy() {
     normalize_port_specs "$XNS_P2P_PORTS" >/dev/null || return 1
 }
 
+firewall_load_relay_policy() {
+    XNS_RELAY_FIREWALL_ENABLED=0
+    XNS_RELAY_FIREWALL_BACKEND=""
+    XNS_RELAY_FIREWALL_TRANSIT_IP=""
+    XNS_RELAY_FIREWALL_PORT=""
+    XNS_RELAY_FIREWALL_PROTOCOLS=""
+    XNS_RELAY_FIREWALL_SSH_PORTS=""
+    XNS_RELAY_FIREWALL_UPDATED_AT=""
+    [[ -f $FIREWALL_RELAY_POLICY_FILE ]] || return 1
+    # The policy is a root-managed file generated by this script.
+    # shellcheck disable=SC1090
+    source "$FIREWALL_RELAY_POLICY_FILE" || return 1
+    [[ ${XNS_RELAY_FIREWALL_ENABLED:-0} == "1" ]] || return 1
+    case "$XNS_RELAY_FIREWALL_BACKEND" in
+        ufw|firewalld) ;;
+        *) return 1 ;;
+    esac
+    is_ipv4 "$XNS_RELAY_FIREWALL_TRANSIT_IP" || return 1
+    is_service_port "$XNS_RELAY_FIREWALL_PORT" || return 1
+    case "$XNS_RELAY_FIREWALL_PROTOCOLS" in
+        tcp|udp|tcp,udp) ;;
+        *) return 1 ;;
+    esac
+    normalize_port_specs "$XNS_RELAY_FIREWALL_SSH_PORTS" >/dev/null || return 1
+}
+
+firewall_write_relay_policy() {
+    local backend=$1 transit_ip=$2 port=$3 protocols=$4 ssh_specs=$5 tmp
+
+    mkdir -p "$FIREWALL_ROOT" || return 1
+    chmod 0700 "$FIREWALL_ROOT" || return 1
+    tmp=$(mktemp "${FIREWALL_RELAY_POLICY_FILE}.XXXXXX") || return 1
+    {
+        printf 'XNS_RELAY_FIREWALL_ENABLED=1\n'
+        printf 'XNS_RELAY_FIREWALL_BACKEND=%q\n' "$backend"
+        printf 'XNS_RELAY_FIREWALL_TRANSIT_IP=%q\n' "$transit_ip"
+        printf 'XNS_RELAY_FIREWALL_PORT=%q\n' "$port"
+        printf 'XNS_RELAY_FIREWALL_PROTOCOLS=%q\n' "$protocols"
+        printf 'XNS_RELAY_FIREWALL_SSH_PORTS=%q\n' "$ssh_specs"
+        printf 'XNS_RELAY_FIREWALL_UPDATED_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } >"$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    chmod 0600 "$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    mv -f "$tmp" "$FIREWALL_RELAY_POLICY_FILE"
+}
+
+firewall_detect_relay_backend() {
+    local policy_backend="" p2p_backend=""
+
+    if firewall_load_policy && firewall_backend_active "$XNS_FIREWALL_BACKEND"; then
+        policy_backend=$XNS_FIREWALL_BACKEND
+    fi
+    if firewall_load_p2p_policy && firewall_p2p_backend_active "$XNS_P2P_BACKEND"; then
+        p2p_backend=$XNS_P2P_BACKEND
+    fi
+    if [[ -n $policy_backend ]]; then
+        case "$policy_backend" in
+            ufw|firewalld)
+                printf '%s' "$policy_backend"
+                return 0
+                ;;
+            *)
+                # An active nftables/iptables inbound policy can bypass a
+                # separate UFW/firewalld relay chain. Refuse rather than
+                # creating a source restriction that is not actually effective.
+                printf '%s' "$policy_backend"
+                return 0
+                ;;
+        esac
+    fi
+    if firewall_ufw_enabled; then
+        printf 'ufw'
+        return 0
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 \
+        && firewall-cmd --state >/dev/null 2>&1 \
+        && firewall_firewalld_priority_supported; then
+        printf 'firewalld'
+        return 0
+    fi
+    if [[ -n $p2p_backend ]]; then
+        printf '%s' "$p2p_backend"
+        return 0
+    fi
+    return 1
+}
+
 firewall_nft_table_active() {
     command -v nft >/dev/null 2>&1 || return 1
     nft list table inet "$FIREWALL_TABLE" >/dev/null 2>&1
@@ -1051,6 +1532,45 @@ firewall_ufw_block_text() {
         printf -- '-A %s -j DROP\n' "$UFW_CHAIN_NAME"
     fi
     printf '%s\n' "$UFW_BLOCK_END"
+}
+
+firewall_ufw_relay_text() {
+    local transit_ip=$1 port=$2 protocols=$3 ssh_specs=$4 input_chain=${5:-ufw-before-input}
+    local include_relay=${6:-1} spec dport proto
+    local -a spec_list=()
+
+    printf '%s\n' "$UFW_RELAY_BEGIN"
+    printf ':%s - [0:0]\n' "$UFW_RELAY_CHAIN_NAME"
+    printf -- '-A %s -j %s\n' "$input_chain" "$UFW_RELAY_CHAIN_NAME"
+    ssh_specs=${ssh_specs//,/ }
+    read -r -a spec_list <<<"$ssh_specs"
+    for spec in "${spec_list[@]}"; do
+        parse_port_spec "$spec" || return 1
+        dport=$PORT_SPEC_START
+        [[ $PORT_SPEC_START != "$PORT_SPEC_END" ]] \
+            && dport="${PORT_SPEC_START}:${PORT_SPEC_END}"
+        printf -- '-A %s -p %s --dport %s -j ACCEPT\n' \
+            "$UFW_RELAY_CHAIN_NAME" "$PORT_SPEC_PROTOCOL" "$dport"
+    done
+    if ((include_relay == 1)); then
+        for proto in tcp udp; do
+            case ",${protocols}," in
+                *",${proto},"*)
+                    printf -- '-A %s -s %s -p %s --dport %s -j ACCEPT\n' \
+                        "$UFW_RELAY_CHAIN_NAME" "$transit_ip" "$proto" "$port"
+                    ;;
+            esac
+        done
+        for proto in tcp udp; do
+            case ",${protocols}," in
+                *",${proto},"*)
+                    printf -- '-A %s -p %s --dport %s -j DROP\n' \
+                        "$UFW_RELAY_CHAIN_NAME" "$proto" "$port"
+                    ;;
+            esac
+        done
+    fi
+    printf '%s\n' "$UFW_RELAY_END"
 }
 
 firewall_ufw_p2p_text() {
@@ -1460,6 +1980,39 @@ firewall_remove_ufw_block() {
     ' "$source" >"$destination"
 }
 
+firewall_insert_ufw_relay_block() {
+    local source=$1 block=$2 destination=$3
+
+    awk -v begin="$UFW_RELAY_BEGIN" -v end="$UFW_RELAY_END" -v blockfile="$block" '
+        BEGIN { skip = 0; inserted = 0 }
+        $0 == begin { skip = 1; next }
+        $0 == end { skip = 0; next }
+        skip { next }
+        $0 == "# End required lines" && !inserted {
+            print
+            while ((getline line < blockfile) > 0) {
+                print line
+            }
+            close(blockfile)
+            inserted = 1
+            next
+        }
+        { print }
+        END { if (!inserted) exit 2 }
+    ' "$source" >"$destination"
+}
+
+firewall_remove_ufw_relay_block() {
+    local source=$1 destination=$2
+
+    awk -v begin="$UFW_RELAY_BEGIN" -v end="$UFW_RELAY_END" '
+        $0 == begin { skip = 1; next }
+        $0 == end { skip = 0; next }
+        skip { next }
+        { print }
+    ' "$source" >"$destination"
+}
+
 firewall_insert_ufw_p2p_block() {
     local source=$1 block=$2 destination=$3
 
@@ -1635,6 +2188,196 @@ firewall_apply_ufw_rules() {
         firewall_reload_ufw >/dev/null 2>&1 || true
         return 1
     fi
+}
+
+firewall_ufw_relay_active() {
+    local source=${1:-${XNS_RELAY_FIREWALL_TRANSIT_IP:-}}
+    local port=${2:-${XNS_RELAY_FIREWALL_PORT:-}}
+    local rules
+
+    firewall_ufw_enabled || return 1
+    command -v iptables >/dev/null 2>&1 || return 1
+    iptables -w -C ufw-before-input -j "$UFW_RELAY_CHAIN_NAME" >/dev/null 2>&1 || return 1
+    rules=$(iptables -w -S "$UFW_RELAY_CHAIN_NAME" 2>/dev/null) || return 1
+    if [[ -n $source && -n $port ]]; then
+        grep -F -- "-s ${source}" <<<"$rules" | grep -Fq -- "--dport ${port}" || return 1
+        grep -F -- "--dport ${port}" <<<"$rules" | grep -Fq -- '-j DROP' || return 1
+    else
+        grep -q -- '--dport' <<<"$rules"
+    fi
+}
+
+firewall_apply_ufw_relay_rules() {
+    local transit_ip=$1 port=$2 protocols=$3 ssh_specs=$4
+    local block4 block6 candidate4 candidate6 backup4 backup6 restore4 restore6
+
+    command -v ufw >/dev/null 2>&1 || return 1
+    command -v iptables-restore >/dev/null 2>&1 || return 1
+    [[ -f $UFW_BEFORE_FILE ]] || return 1
+    mkdir -p "$FIREWALL_ROOT" || return 1
+    chmod 0700 "$FIREWALL_ROOT" || return 1
+    block4=$(mktemp "${FIREWALL_ROOT}/.ufw-relay-before.XXXXXX") || return 1
+    block6=$(mktemp "${FIREWALL_ROOT}/.ufw-relay-before6.XXXXXX") || {
+        rm -f "$block4"
+        return 1
+    }
+    candidate4=$(mktemp "${UFW_BEFORE_FILE}.xns-relay.XXXXXX") || {
+        rm -f "$block4" "$block6"
+        return 1
+    }
+    candidate6=""
+    if [[ -f $UFW_BEFORE6_FILE ]]; then
+        candidate6=$(mktemp "${UFW_BEFORE6_FILE}.xns-relay.XXXXXX") || {
+            rm -f "$block4" "$block6" "$candidate4"
+            return 1
+        }
+    fi
+    if ! chmod --reference="$UFW_BEFORE_FILE" "$candidate4" 2>/dev/null; then
+        chmod 0640 "$candidate4" || {
+            rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+            return 1
+        }
+    fi
+    if [[ -n $candidate6 ]] \
+        && ! chmod --reference="$UFW_BEFORE6_FILE" "$candidate6" 2>/dev/null; then
+        chmod 0640 "$candidate6" || {
+            rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+            return 1
+        }
+    fi
+    if ! firewall_ufw_relay_text "$transit_ip" "$port" "$protocols" "$ssh_specs" ufw-before-input 1 >"$block4" \
+        || ! firewall_insert_ufw_relay_block "$UFW_BEFORE_FILE" "$block4" "$candidate4"; then
+        rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+        return 1
+    fi
+    if [[ -n $candidate6 ]]; then
+        if ! firewall_ufw_relay_text "$transit_ip" "$port" "$protocols" "$ssh_specs" ufw6-before-input 0 >"$block6" \
+            || ! firewall_insert_ufw_relay_block "$UFW_BEFORE6_FILE" "$block6" "$candidate6"; then
+            rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+            return 1
+        fi
+    fi
+    restore4=$(command -v iptables-restore)
+    if "$restore4" --help 2>&1 | grep -q -- '--test' \
+        && ! "$restore4" --test <"$candidate4"; then
+        rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+        return 1
+    fi
+    restore6=$(command -v ip6tables-restore 2>/dev/null || true)
+    if [[ -n $candidate6 && -n $restore6 ]] \
+        && command -v ip6tables >/dev/null 2>&1 \
+        && ip6tables -w -S >/dev/null 2>&1 \
+        && "$restore6" --help 2>&1 | grep -q -- '--test' \
+        && ! "$restore6" --test <"$candidate6"; then
+        rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+        return 1
+    fi
+    backup4="${FIREWALL_ROOT}/ufw-relay-before.rules.backup"
+    backup6="${FIREWALL_ROOT}/ufw-relay-before6.rules.backup"
+    cp -p "$UFW_BEFORE_FILE" "$backup4" || {
+        rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+        return 1
+    }
+    if [[ -n $candidate6 ]]; then
+        cp -p "$UFW_BEFORE6_FILE" "$backup6" || {
+            rm -f "$block4" "$block6" "$candidate4" "$candidate6" "$backup4"
+            return 1
+        }
+    fi
+    if ! mv -f "$candidate4" "$UFW_BEFORE_FILE" \
+        || { [[ -n $candidate6 ]] && ! mv -f "$candidate6" "$UFW_BEFORE6_FILE"; }; then
+        cp -p "$backup4" "$UFW_BEFORE_FILE" >/dev/null 2>&1 || true
+        [[ -f $backup6 ]] && cp -p "$backup6" "$UFW_BEFORE6_FILE" >/dev/null 2>&1 || true
+        rm -f "$block4" "$block6" "$candidate4" "$candidate6"
+        return 1
+    fi
+    rm -f "$block4" "$block6"
+    if ! firewall_reload_ufw || ! firewall_ufw_relay_active "$transit_ip" "$port"; then
+        cp -p "$backup4" "$UFW_BEFORE_FILE" >/dev/null 2>&1 || true
+        [[ -f $backup6 ]] && cp -p "$backup6" "$UFW_BEFORE6_FILE" >/dev/null 2>&1 || true
+        firewall_reload_ufw >/dev/null 2>&1 || true
+        return 1
+    fi
+}
+
+firewall_remove_ufw_relay_rules() {
+    local changed=0 source candidate cmd
+
+    for source in "$UFW_BEFORE_FILE" "$UFW_BEFORE6_FILE"; do
+        [[ -f $source ]] || continue
+        grep -qF "$UFW_RELAY_BEGIN" "$source" || continue
+        candidate=$(mktemp "${source}.xns-relay.XXXXXX") || return 1
+        if ! chmod --reference="$source" "$candidate" 2>/dev/null; then
+            chmod 0640 "$candidate" || {
+                rm -f "$candidate"
+                return 1
+            }
+        fi
+        if ! firewall_remove_ufw_relay_block "$source" "$candidate"; then
+            rm -f "$candidate"
+            return 1
+        fi
+        mv -f "$candidate" "$source" || {
+            rm -f "$candidate"
+            return 1
+        }
+        changed=1
+    done
+    if ((changed == 1)) && firewall_ufw_enabled; then
+        firewall_reload_ufw || return 1
+    fi
+    for cmd in iptables ip6tables; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        while "$cmd" -w -C ufw-before-input -j "$UFW_RELAY_CHAIN_NAME" >/dev/null 2>&1; do
+            "$cmd" -w -D ufw-before-input -j "$UFW_RELAY_CHAIN_NAME" || break
+        done
+        "$cmd" -w -F "$UFW_RELAY_CHAIN_NAME" >/dev/null 2>&1 || true
+        "$cmd" -w -X "$UFW_RELAY_CHAIN_NAME" >/dev/null 2>&1 || true
+    done
+}
+
+firewall_remove_legacy_ufw_relay_rules() {
+    local transit_ip=${1:-} port=${2:-} ssh_specs=${3:-} spec dport
+    local -a spec_list=()
+
+    [[ -n $transit_ip && -n $port ]] || return 0
+    command -v ufw >/dev/null 2>&1 || return 0
+    ufw delete allow proto tcp from "$transit_ip" to any port "$port" \
+        >/dev/null 2>&1 || true
+    ufw delete allow from "$transit_ip" to any port "$port" proto tcp \
+        >/dev/null 2>&1 || true
+    ufw delete allow proto udp from "$transit_ip" to any port "$port" \
+        >/dev/null 2>&1 || true
+    ufw delete allow from "$transit_ip" to any port "$port" proto udp \
+        >/dev/null 2>&1 || true
+    if [[ -n $ssh_specs ]]; then
+        ssh_specs=${ssh_specs//,/ }
+        read -r -a spec_list <<<"$ssh_specs"
+        for spec in "${spec_list[@]}"; do
+            parse_port_spec "$spec" || continue
+            dport=$PORT_SPEC_START
+            [[ $PORT_SPEC_START != "$PORT_SPEC_END" ]] \
+                && dport="${PORT_SPEC_START}:${PORT_SPEC_END}"
+            ufw delete allow "${dport}/${PORT_SPEC_PROTOCOL}" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+firewall_preserve_ufw_ssh_rules() {
+    local ssh_specs=${1:-} spec dport
+    local -a spec_list=()
+
+    [[ -n $ssh_specs ]] || return 0
+    command -v ufw >/dev/null 2>&1 || return 0
+    ssh_specs=${ssh_specs//,/ }
+    read -r -a spec_list <<<"$ssh_specs"
+    for spec in "${spec_list[@]}"; do
+        parse_port_spec "$spec" || continue
+        dport=$PORT_SPEC_START
+        [[ $PORT_SPEC_START != "$PORT_SPEC_END" ]] \
+            && dport="${PORT_SPEC_START}:${PORT_SPEC_END}"
+        ufw allow "${dport}/${PORT_SPEC_PROTOCOL}" >/dev/null || return 1
+    done
 }
 
 firewall_apply_ufw_p2p_rules() {
@@ -1883,6 +2626,98 @@ firewall_apply_firewalld_rules() {
         return 1
     fi
     firewall_firewalld_active
+}
+
+firewall_firewalld_relay_rule_text() {
+    local transit_ip=$1 port=$2 proto=$3
+
+    printf 'rule priority="%s" family="ipv4" source address="%s" port port="%s" protocol="%s" accept\n' \
+        "$FIREWALL_FIREWALLD_RELAY_PRIORITY" "$transit_ip" "$port" "$proto"
+}
+
+firewall_firewalld_relay_drop_rule_text() {
+    local transit_ip=$1 port=$2 proto=$3
+
+    printf 'rule priority="%s" family="ipv4" port port="%s" protocol="%s" drop\n' \
+        "$FIREWALL_FIREWALLD_RELAY_DROP_PRIORITY" "$port" "$proto"
+}
+
+firewall_remove_firewalld_relay_rules() {
+    local transit_ip=${1:-} port=${2:-} reload=${3:-1}
+    local zone proto rule removed=0
+
+    [[ -n $transit_ip && -n $port ]] || return 0
+    command -v firewall-cmd >/dev/null 2>&1 || return 1
+    zone=$(firewall-cmd --get-default-zone 2>/dev/null) || return 1
+    for proto in tcp udp; do
+        while IFS= read -r rule; do
+            case "$rule" in
+                *source\ address=\"${transit_ip}\"*port=\"${port}\"*protocol=\"${proto}\"*accept*|\
+                *source\ address=\"${transit_ip}\"*port=\"${port}\"*protocol=\"${proto}\"*drop*|\
+                *source\ address=${transit_ip}*port=${port}*protocol=${proto}*accept*|\
+                *source\ address=${transit_ip}*port=${port}*protocol=${proto}*drop*)
+                    ;;
+                *) continue ;;
+            esac
+            firewall-cmd --permanent --zone="$zone" --remove-rich-rule="$rule" \
+                >/dev/null || return 1
+            removed=1
+        done < <(firewall-cmd --permanent --zone="$zone" --list-rich-rules 2>/dev/null)
+    done
+    if ((removed == 1 && reload == 1)); then
+        firewall-cmd --reload >/dev/null || return 1
+    fi
+}
+
+firewall_firewalld_relay_active() {
+    local transit_ip=${1:-$XNS_RELAY_FIREWALL_TRANSIT_IP}
+    local port=${2:-$XNS_RELAY_FIREWALL_PORT}
+    local protocols=${3:-$XNS_RELAY_FIREWALL_PROTOCOLS}
+    local zone proto rule
+
+    command -v firewall-cmd >/dev/null 2>&1 || return 1
+    firewall-cmd --state >/dev/null 2>&1 || return 1
+    zone=$(firewall-cmd --get-default-zone 2>/dev/null) || return 1
+    for proto in tcp udp; do
+        case ",${protocols}," in
+            *",${proto},"*)
+                rule=$(firewall_firewalld_relay_rule_text "$transit_ip" "$port" "$proto")
+                firewall-cmd --permanent --zone="$zone" --list-rich-rules 2>/dev/null \
+                    | grep -Fqx "$rule" || return 1
+                rule=$(firewall_firewalld_relay_drop_rule_text "$transit_ip" "$port" "$proto")
+                firewall-cmd --permanent --zone="$zone" --list-rich-rules 2>/dev/null \
+                    | grep -Fqx "$rule" || return 1
+                ;;
+        esac
+    done
+}
+
+firewall_apply_firewalld_relay_rules() {
+    local transit_ip=$1 port=$2 protocols=$3 old_ip=${4:-} old_port=${5:-}
+    local zone proto rule
+
+    command -v firewall-cmd >/dev/null 2>&1 || return 1
+    firewall-cmd --state >/dev/null 2>&1 || return 1
+    firewall_firewalld_priority_supported || return 1
+    zone=$(firewall-cmd --get-default-zone 2>/dev/null) || return 1
+    if [[ -n $old_ip && -n $old_port ]]; then
+        firewall_remove_firewalld_relay_rules "$old_ip" "$old_port" 0 || return 1
+    fi
+    firewall-cmd --permanent --add-service=ssh >/dev/null || return 1
+    for proto in tcp udp; do
+        case ",${protocols}," in
+            *",${proto},"*)
+                rule=$(firewall_firewalld_relay_drop_rule_text "$transit_ip" "$port" "$proto")
+                firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" \
+                    >/dev/null || return 1
+                rule=$(firewall_firewalld_relay_rule_text "$transit_ip" "$port" "$proto")
+                firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" \
+                    >/dev/null || return 1
+                ;;
+        esac
+    done
+    firewall-cmd --reload >/dev/null || return 1
+    firewall_firewalld_relay_active "$transit_ip" "$port" "$protocols"
 }
 
 firewall_remove_firewalld_rules() {
@@ -2522,9 +3357,21 @@ firewall_disable_p2p_policy() {
 firewall_force_cleanup_all() {
     firewall_remove_ufw_p2p_rules >/dev/null 2>&1 \
         || log_warn "清理 UFW P2P 规则失败。"
+    if firewall_load_relay_policy && [[ $XNS_RELAY_FIREWALL_BACKEND == "ufw" ]]; then
+        firewall_preserve_ufw_ssh_rules "$XNS_RELAY_FIREWALL_SSH_PORTS" \
+            || log_warn "保留 UFW SSH 放行失败。"
+    fi
+    firewall_remove_ufw_relay_rules >/dev/null 2>&1 \
+        || log_warn "清理 UFW 中转规则失败。"
     firewall_remove_ufw_rules >/dev/null 2>&1 \
         || log_warn "清理 UFW 入站规则失败。"
     if command -v firewall-cmd >/dev/null 2>&1; then
+        if firewall_load_relay_policy; then
+            firewall_remove_firewalld_relay_rules \
+                "$XNS_RELAY_FIREWALL_TRANSIT_IP" "$XNS_RELAY_FIREWALL_PORT" 1 \
+                >/dev/null 2>&1 \
+                || log_warn "清理 firewalld 中转规则失败。"
+        fi
         firewall_remove_firewalld_p2p_rules >/dev/null 2>&1 \
             || log_warn "清理 firewalld P2P 规则失败。"
         firewall_remove_firewalld_rules >/dev/null 2>&1 \
@@ -2535,10 +3382,12 @@ firewall_force_cleanup_all() {
     firewall_remove_iptables_rules >/dev/null 2>&1 \
         || log_warn "清理 iptables 规则失败。"
     remove_firewall_service
-    rm -f "$FIREWALL_POLICY_FILE" "$FIREWALL_P2P_POLICY_FILE" \
+    rm -f "$FIREWALL_POLICY_FILE" "$FIREWALL_P2P_POLICY_FILE" "$FIREWALL_RELAY_POLICY_FILE" \
         "$FIREWALL_RULES_FILE" "$FIREWALL_IPTABLES_HELPER" \
         "${FIREWALL_ROOT}/ufw-before.rules.backup" \
         "${FIREWALL_ROOT}/ufw-before6.rules.backup" \
+        "${FIREWALL_ROOT}/ufw-relay-before.rules.backup" \
+        "${FIREWALL_ROOT}/ufw-relay-before6.rules.backup" \
         "${FIREWALL_ROOT}/ufw-p2p-before.rules.backup" \
         "${FIREWALL_ROOT}/ufw-p2p-before6.rules.backup"
     rmdir "$FIREWALL_ROOT" >/dev/null 2>&1 || true
@@ -2553,6 +3402,7 @@ firewall_reset_all() {
         confirm "清除本脚本创建的全部入站端口策略和 BT/P2P 封禁" "n" || return 0
     fi
     firewall_disable_p2p_policy 1
+    firewall_clear_relay_policy 1
     firewall_clear_policy 1
     firewall_force_cleanup_all
     log_ok "本脚本创建的防火墙策略已全部清除。"
@@ -2625,6 +3475,35 @@ firewall_show_p2p_status() {
     fi
 }
 
+firewall_show_relay_status() {
+    local active="否" transport
+
+    if ! firewall_load_relay_policy; then
+        printf 'SS2022 中转来源限制: 未设置\n'
+        return 0
+    fi
+    case "$XNS_RELAY_FIREWALL_PROTOCOLS" in
+        tcp) transport="TCP" ;;
+        udp) transport="UDP" ;;
+        *) transport="TCP+UDP" ;;
+    esac
+    case "$XNS_RELAY_FIREWALL_BACKEND" in
+        ufw) firewall_ufw_relay_active && active="是" ;;
+        firewalld) firewall_firewalld_relay_active && active="是" ;;
+    esac
+    printf 'SS2022 中转来源限制: 已启用\n'
+    printf '中转防火墙后端: %s\n' "$XNS_RELAY_FIREWALL_BACKEND"
+    printf '中转规则生效: %s\n' "$active"
+    printf '中转端口: %s/%s <- %s\n' \
+        "$XNS_RELAY_FIREWALL_PORT" "$transport" "$XNS_RELAY_FIREWALL_TRANSIT_IP"
+    printf '中转 SSH 保护端口: %s\n' "$XNS_RELAY_FIREWALL_SSH_PORTS"
+    [[ -n $XNS_RELAY_FIREWALL_UPDATED_AT ]] \
+        && printf '中转规则更新时间: %s\n' "$XNS_RELAY_FIREWALL_UPDATED_AT"
+    if [[ $active == "否" ]]; then
+        log_warn "已保存中转防火墙策略但当前未生效，请重新执行 xns relay landing。"
+    fi
+}
+
 firewall_show_status() {
     local backend="" active="未设置"
     local loaded=0
@@ -2662,6 +3541,7 @@ firewall_show_status() {
     else
         printf '端口策略: 未设置\n'
     fi
+    firewall_show_relay_status
     firewall_show_p2p_status
     if ((loaded == 1)) && [[ $active == "否" ]]; then
         log_warn "已保存策略规则但当前未生效，请重新执行设置命令。"
@@ -2781,6 +3661,122 @@ cmd_bt() {
     fi
 }
 
+firewall_clear_relay_policy() {
+    local assume_yes=${1:-0}
+
+    require_root
+    if ! firewall_load_relay_policy; then
+        log_info "当前未设置 SS2022 中转来源限制。"
+        return 0
+    fi
+    if ((assume_yes == 0)); then
+        confirm "清除 SS2022 中转来源限制规则" "n" || return 0
+    fi
+    if [[ $XNS_RELAY_FIREWALL_BACKEND == "ufw" ]]; then
+        firewall_preserve_ufw_ssh_rules "$XNS_RELAY_FIREWALL_SSH_PORTS" \
+            || die "保留 UFW SSH 放行失败，未清除中转规则。"
+    fi
+    firewall_remove_relay_backend_rules "$XNS_RELAY_FIREWALL_BACKEND" \
+        "$XNS_RELAY_FIREWALL_TRANSIT_IP" "$XNS_RELAY_FIREWALL_PORT" \
+        || die "清除中转防火墙规则失败。"
+    rm -f "$FIREWALL_RELAY_POLICY_FILE"
+    log_ok "SS2022 中转来源限制已清除。"
+}
+
+firewall_relay_command() {
+    local action=${1:-status}
+    local assume_yes=0 source_ip="" port="" protocols=""
+    [[ $# -gt 0 ]] && shift
+
+    case "$action" in
+        status|show|list)
+            firewall_show_relay_status
+            ;;
+        clear|remove|disable)
+            while (($# > 0)); do
+                case "$1" in
+                    --yes|-y) assume_yes=1; shift ;;
+                    --help|-h)
+                        printf '%s\n' "用法: xns firewall relay clear [--yes]"
+                        return 0
+                        ;;
+                    *) die "未知参数：$1" ;;
+                esac
+            done
+            firewall_clear_relay_policy "$assume_yes"
+            ;;
+        apply|enable|on)
+            if load_relay_profile "$RELAY_LANDING_PROFILE"; then
+                source_ip=${XNS_RELAY_TRANSIT_IP:-}
+                port=${XNS_RELAY_SS_PORT:-}
+            fi
+            while (($# > 0)); do
+                case "$1" in
+                    --source|--transit-ip)
+                        source_ip=${2:-}
+                        shift 2
+                        ;;
+                    --port)
+                        port=${2:-}
+                        shift 2
+                        ;;
+                    --protocols)
+                        protocols=${2:-}
+                        shift 2
+                        ;;
+                    --tcp-only)
+                        set_relay_tcp_only 1
+                        protocols="tcp"
+                        shift
+                        ;;
+                    --udp|--tcp-and-udp)
+                        set_relay_tcp_only 0
+                        protocols="tcp,udp"
+                        shift
+                        ;;
+                    --yes|-y)
+                        assume_yes=1
+                        shift
+                        ;;
+                    --help|-h)
+                        cat <<'EOF'
+用法: xns firewall relay apply --source TRANSIT_IP --port 8388 [--protocols tcp|tcp,udp] [--yes]
+      xns firewall relay status
+      xns firewall relay clear [--yes]
+EOF
+                        return 0
+                        ;;
+                    *) die "未知参数：$1" ;;
+                esac
+            done
+            is_ipv4 "$source_ip" || die "中转机来源 IPv4 无效：${source_ip}"
+            is_service_port "$port" || die "中转端口无效：${port}"
+            if [[ -n $protocols ]]; then
+                case "$protocols" in
+                    tcp) set_relay_tcp_only 1 ;;
+                    tcp,udp|udp) set_relay_tcp_only 0 ;;
+                    *) die "--protocols 仅支持 tcp 或 tcp,udp。" ;;
+                esac
+            fi
+            if ((assume_yes == 0)); then
+                confirm "应用脚本管理的 SS2022 中转来源限制" "y" || return 0
+            fi
+            configure_relay_firewall "$source_ip" "$port"
+            ;;
+        help|--help|-h)
+            cat <<'EOF'
+用法:
+  xns firewall relay status
+  xns firewall relay apply --source TRANSIT_IP --port 8388 [--protocols tcp|tcp,udp] [--yes]
+  xns firewall relay clear [--yes]
+EOF
+            ;;
+        *)
+            die "未知中转防火墙操作：${action}"
+            ;;
+    esac
+}
+
 firewall_mode_command() {
     local mode=$1
     local ports="" assume_yes=0 ssh_port="" backend="auto" value
@@ -2853,8 +3849,9 @@ firewall_menu() {
         printf '%s\n' '  4. 清除入站策略（保留 P2P）'
         printf '%s\n' '  5. BT / P2P 宿主机封禁'
         printf '%s\n' '  6. 清除全部 XNS 防火墙策略'
+        printf '%s\n' '  7. 清除 SS2022 中转来源限制'
         printf '%s\n' '  0. 返回主菜单'
-        choice=$(read_line "请输入选择 [0-6]: ")
+        choice=$(read_line "请输入选择 [0-7]: ")
         case "$choice" in
             1) firewall_show_policy_list ;;
             2) firewall_prompt_apply whitelist ;;
@@ -2862,9 +3859,10 @@ firewall_menu() {
             4) firewall_clear_policy 0 ;;
             5) firewall_p2p_menu ;;
             6) firewall_reset_all 0 ;;
+            7) firewall_clear_relay_policy 0 ;;
             0|q|Q|exit|quit) return 0 ;;
             *)
-                log_warn "请输入正确的数字 [0-6]。"
+                log_warn "请输入正确的数字 [0-7]。"
                 continue
                 ;;
         esac
@@ -2880,6 +3878,7 @@ cmd_firewall() {
         menu) firewall_menu ;;
         status|show) firewall_show_status ;;
         list|ls) firewall_show_policy_list ;;
+        relay|ss2022) firewall_relay_command "$@" ;;
         p2p|bt) firewall_p2p_command "$@" ;;
         whitelist|white|allow-only) firewall_mode_command whitelist "$@" ;;
         blacklist|black|block|deny) firewall_mode_command blacklist "$@" ;;
@@ -2920,6 +3919,9 @@ cmd_firewall() {
   xns firewall                         打开端口策略菜单
   xns firewall status                  查看当前策略和系统防火墙
   xns firewall list                    只查看白名单/黑名单端口列表
+  xns firewall relay status            查看 SS2022 中转来源限制
+  xns firewall relay clear [--yes]     清除 SS2022 中转来源限制
+  xns firewall relay apply --source IP --port 8388
   xns firewall p2p status              查看 BT/P2P 端口封禁
   xns firewall p2p enable --yes        开启 BT/P2P 端口封禁
   xns firewall p2p disable --yes       关闭 BT/P2P 端口封禁
@@ -3028,6 +4030,32 @@ load_relay_profile() {
     source "$path"
 }
 
+relay_tcp_only() {
+    local value=${XNS_RELAY_TCP_ONLY:-$RELAY_TCP_ONLY}
+    case "$value" in
+        1|true|TRUE|yes|YES|tcp|TCP) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+relay_ipv4_only() {
+    local value=${XNS_RELAY_IPV4_ONLY:-$RELAY_IPV4_ONLY}
+    case "$value" in
+        1|true|TRUE|yes|YES|ipv4|IPV4) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+set_relay_tcp_only() {
+    RELAY_TCP_ONLY=$1
+    XNS_RELAY_TCP_ONLY=$1
+}
+
+set_relay_ipv4_only() {
+    RELAY_IPV4_ONLY=$1
+    XNS_RELAY_IPV4_ONLY=$1
+}
+
 write_relay_profile() {
     local path=$1 role=$2 transit_ip=$3 landing_ip=$4 port=$5 method=$6 password=$7 tag=$8
     local tmp
@@ -3043,6 +4071,8 @@ write_relay_profile() {
         printf 'XNS_RELAY_SS_METHOD=%q\n' "$method"
         printf 'XNS_RELAY_SS_PASSWORD=%q\n' "$password"
         printf 'XNS_RELAY_OUTBOUND_TAG=%q\n' "$tag"
+        printf 'XNS_RELAY_TCP_ONLY=%q\n' "$(relay_tcp_only && printf '1' || printf '0')"
+        printf 'XNS_RELAY_IPV4_ONLY=%q\n' "$(relay_ipv4_only && printf '1' || printf '0')"
         printf 'XNS_RELAY_UPDATED_AT=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     } >"$tmp" || {
         rm -f "$tmp"
@@ -3060,6 +4090,9 @@ write_relay_profile() {
 
 relay_outbounds_json() {
     local tag=$1 landing_ip=$2 port=$3 method=$4 password=$5
+    local network_line=""
+
+    relay_tcp_only && network_line=$'      "network": "tcp",\n'
     cat <<EOF
 [
   {
@@ -3068,7 +4101,7 @@ relay_outbounds_json() {
     "settings": {
       "server": "${landing_ip}",
       "server_port": ${port},
-      "method": "${method}",
+${network_line}      "method": "${method}",
       "password": "${password}"
     }
   }
@@ -3088,9 +4121,13 @@ EOF
 }
 
 make_relay_pair_code() {
-    local landing_ip=$1 port=$2 method=$3 password=$4 tag=$5 payload encoded
+    local landing_ip=$1 port=$2 method=$3 password=$4 tag=$5 tcp_only=${6:-0} payload encoded
 
-    payload=$(printf '%s|%s|%s|%s|%s' "$landing_ip" "$port" "$method" "$password" "$tag")
+    if [[ $tcp_only == "1" ]]; then
+        payload=$(printf '%s|%s|%s|%s|%s' "$landing_ip" "$port" "$method" "$password" "$tag")
+    else
+        payload=$(printf '%s|%s|%s|%s|%s|%s' "$landing_ip" "$port" "$method" "$password" "$tag" "$tcp_only")
+    fi
     encoded=$(printf '%s' "$payload" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
     printf 'XNS1:%s' "$encoded"
 }
@@ -3103,6 +4140,7 @@ decode_relay_pair_code() {
     RELAY_PAIR_METHOD=""
     RELAY_PAIR_PASSWORD=""
     RELAY_PAIR_TAG=""
+    RELAY_PAIR_TCP_ONLY=""
     [[ $code == XNS1:* ]] || return 1
     encoded=${code#XNS1:}
     [[ $encoded =~ ^[A-Za-z0-9_-]+$ ]] || return 1
@@ -3115,12 +4153,14 @@ decode_relay_pair_code() {
         *) return 1 ;;
     esac
     raw=$(printf '%s%s' "$encoded" "$padding" | base64 -d 2>/dev/null) || return 1
-    IFS='|' read -r RELAY_PAIR_LANDING_IP RELAY_PAIR_PORT RELAY_PAIR_METHOD RELAY_PAIR_PASSWORD RELAY_PAIR_TAG <<<"$raw"
+    IFS='|' read -r RELAY_PAIR_LANDING_IP RELAY_PAIR_PORT RELAY_PAIR_METHOD RELAY_PAIR_PASSWORD RELAY_PAIR_TAG RELAY_PAIR_TCP_ONLY <<<"$raw"
+    [[ -n $RELAY_PAIR_TCP_ONLY ]] || RELAY_PAIR_TCP_ONLY=1
     is_ipv4 "$RELAY_PAIR_LANDING_IP" \
         && is_service_port "$RELAY_PAIR_PORT" \
         && is_ss2022_method "$RELAY_PAIR_METHOD" \
         && is_ss2022_password "$RELAY_PAIR_PASSWORD" "$RELAY_PAIR_METHOD" \
-        && is_outbound_tag "$RELAY_PAIR_TAG"
+        && is_outbound_tag "$RELAY_PAIR_TAG" \
+        && [[ -z $RELAY_PAIR_TCP_ONLY || $RELAY_PAIR_TCP_ONLY == "0" || $RELAY_PAIR_TCP_ONLY == "1" ]]
 }
 
 auto_ss2022_method() {
@@ -3171,21 +4211,25 @@ ss2022_installed() {
 }
 
 write_ss2022_config() {
-    local port=$1 password=$2 method=$3 tmp config_dir
+    local port=$1 password=$2 method=$3 tmp config_dir mode="tcp_and_udp" server="::"
+
+    relay_tcp_only && mode="tcp_only"
+    relay_ipv4_only && server="0.0.0.0"
 
     config_dir=$(dirname "$SS2022_CONFIG")
     mkdir -p "$config_dir" || return 1
     tmp=$(mktemp "${SS2022_CONFIG}.tmp.XXXXXX") || return 1
     if ! cat >"$tmp" <<EOF
 {
-  "server": "::",
+  "server": "${server}",
   "server_port": ${port},
   "password": "${password}",
   "method": "${method}",
   "fast_open": false,
-  "mode": "tcp_and_udp",
+  "mode": "${mode}",
   "timeout": 300,
-  "no_delay": true
+  "no_delay": true,
+  "ipv6_first": false
 }
 EOF
     then
@@ -3200,6 +4244,27 @@ EOF
         rm -f "$tmp"
         return 1
     }
+}
+
+configure_ss2022_ipv4_only() {
+    local config_file=/etc/sysctl.d/99-xns-ss2022-ipv4.conf path value
+
+    if relay_ipv4_only; then
+        value=1
+        printf '%s\n' \
+            'net.ipv6.conf.all.disable_ipv6 = 1' \
+            'net.ipv6.conf.default.disable_ipv6 = 1' >"$config_file" || return 1
+        chmod 0644 "$config_file" || return 1
+    else
+        value=0
+        rm -f "$config_file"
+    fi
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=${value}" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv6.conf.default.disable_ipv6=${value}" >/dev/null 2>&1 || true
+    for path in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [[ -w $path ]] || continue
+        printf '%s\n' "$value" >"$path" 2>/dev/null || true
+    done
 }
 
 run_ss2022_installer() {
@@ -3240,6 +4305,10 @@ ensure_ss2022_landing() {
     fi
     ss2022_installed || {
         log_error "SS2022 安装后未找到程序或配置文件。"
+        return 1
+    }
+    configure_ss2022_ipv4_only || {
+        log_error "配置 SS2022 IPv4-only 网络策略失败。"
         return 1
     }
     write_ss2022_config "$port" "$password" "$method" || {
@@ -3396,75 +4465,79 @@ update_ss2022_binary() {
     log_ok "SS2022 已更新到 ${latest}，原有端口、密钥和防火墙保持不变。"
 }
 
-remove_old_ufw_relay_rules() {
-    local old_ip=${1:-} old_port=${2:-}
-    [[ -n $old_ip && -n $old_port ]] || return 0
-    command -v ufw >/dev/null 2>&1 || return 0
-    ufw delete allow proto tcp from "$old_ip" to any port "$old_port" >/dev/null 2>&1 || true
-    ufw delete allow proto udp from "$old_ip" to any port "$old_port" >/dev/null 2>&1 || true
-}
+firewall_remove_relay_backend_rules() {
+    local backend=$1 transit_ip=${2:-} port=${3:-}
 
-configure_ufw_relay() {
-    local transit_ip=$1 port=$2 old_ip=${3:-} old_port=${4:-}
-    local ssh_server_port
-
-    command -v ufw >/dev/null 2>&1 || return 1
-    remove_old_ufw_relay_rules "$old_ip" "$old_port"
-    ufw default deny incoming >/dev/null || return 1
-    ufw default allow outgoing >/dev/null || return 1
-    ufw allow 22/tcp >/dev/null || return 1
-    if [[ -n ${SSH_CONNECTION:-} ]]; then
-        read -r _ _ _ ssh_server_port <<<"$SSH_CONNECTION"
-        if is_service_port "$ssh_server_port"; then
-            ufw allow "${ssh_server_port}/tcp" >/dev/null || return 1
-        fi
-    fi
-    ufw allow proto tcp from "$transit_ip" to any port "$port" >/dev/null || return 1
-    ufw allow proto udp from "$transit_ip" to any port "$port" >/dev/null || return 1
-    ufw --force enable >/dev/null || return 1
-    ufw status | grep -q 'Status: active'
-}
-
-remove_old_firewalld_relay_rules() {
-    local old_ip=${1:-} old_port=${2:-}
-    local rule
-
-    [[ -n $old_ip && -n $old_port ]] || return 0
-    for rule in tcp udp; do
-        firewall-cmd --permanent --remove-rich-rule="rule family=ipv4 source address=${old_ip} port port=${old_port} protocol=${rule} accept" >/dev/null 2>&1 || true
-    done
-}
-
-configure_firewalld_relay() {
-    local transit_ip=$1 port=$2 old_ip=${3:-} old_port=${4:-}
-
-    command -v firewall-cmd >/dev/null 2>&1 || return 1
-    firewall-cmd --state >/dev/null 2>&1 || return 1
-    remove_old_firewalld_relay_rules "$old_ip" "$old_port"
-    firewall-cmd --permanent --add-service=ssh >/dev/null || return 1
-    firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address=${transit_ip} port port=${port} protocol=tcp accept" >/dev/null || return 1
-    firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address=${transit_ip} port port=${port} protocol=udp accept" >/dev/null || return 1
-    firewall-cmd --reload >/dev/null || return 1
+    case "$backend" in
+        ufw)
+            firewall_remove_ufw_relay_rules || return 1
+            firewall_remove_legacy_ufw_relay_rules "$transit_ip" "$port"
+            ;;
+        firewalld) firewall_remove_firewalld_relay_rules "$transit_ip" "$port" 1 ;;
+        *) return 1 ;;
+    esac
 }
 
 configure_relay_firewall() {
     local transit_ip=$1 port=$2 old_ip=${3:-} old_port=${4:-}
+    local protocols="tcp" transport="TCP" backend ssh_specs
+    local previous_backend="" previous_ip="" previous_port=""
 
-    if configure_ufw_relay "$transit_ip" "$port" "$old_ip" "$old_port"; then
-        log_ok "UFW 已限制 SS2022 ${port}/TCP+UDP 仅允许 ${transit_ip} 访问。"
-        return 0
+    if ! relay_tcp_only; then
+        protocols="tcp,udp"
+        transport="TCP+UDP"
     fi
-    if configure_firewalld_relay "$transit_ip" "$port" "$old_ip" "$old_port"; then
-        log_ok "firewalld 已限制 SS2022 ${port}/TCP+UDP 仅允许 ${transit_ip} 访问。"
-        return 0
+    backend=$(firewall_detect_relay_backend) || {
+        log_warn "未检测到可用的 UFW/firewalld，无法建立脚本管理的中转来源限制。"
+        return 1
+    }
+    case "$backend" in
+        ufw|firewalld) ;;
+        *)
+            log_warn "当前防火墙后端 ${backend} 暂不支持中转来源限制；请切换到 UFW/firewalld。"
+            return 1
+            ;;
+    esac
+    ssh_specs=$(detect_ssh_port_specs) || ssh_specs="22/tcp"
+
+    if firewall_load_relay_policy; then
+        previous_backend=$XNS_RELAY_FIREWALL_BACKEND
+        previous_ip=$XNS_RELAY_FIREWALL_TRANSIT_IP
+        previous_port=$XNS_RELAY_FIREWALL_PORT
     fi
-    log_warn "未检测到可用的 UFW 或 firewalld。请手动限制 SS2022 端口来源 IP。"
-    return 1
+    [[ -n $previous_ip ]] || previous_ip=$old_ip
+    [[ -n $previous_port ]] || previous_port=$old_port
+
+    if [[ -n $previous_backend && $previous_backend != "$backend" ]]; then
+        firewall_remove_relay_backend_rules "$previous_backend" "$previous_ip" "$previous_port" \
+            || { log_warn "清理旧后端 ${previous_backend} 的中转规则失败。"; return 1; }
+        previous_ip=""
+        previous_port=""
+    fi
+
+    case "$backend" in
+        ufw)
+            firewall_apply_ufw_relay_rules "$transit_ip" "$port" "$protocols" "$ssh_specs" \
+                || return 1
+            firewall_remove_legacy_ufw_relay_rules "$transit_ip" "$port" "$ssh_specs"
+            if [[ -n $previous_ip && -n $previous_port ]]; then
+                firewall_remove_legacy_ufw_relay_rules \
+                    "$previous_ip" "$previous_port" "$ssh_specs"
+            fi
+            ;;
+        firewalld)
+            firewall_apply_firewalld_relay_rules "$transit_ip" "$port" "$protocols" \
+                "$previous_ip" "$previous_port" || return 1
+            ;;
+    esac
+    firewall_write_relay_policy "$backend" "$transit_ip" "$port" "$protocols" "$ssh_specs" \
+        || return 1
+    log_ok "${backend} 已通过 xns firewall 管理中转规则：${port}/${transport} 仅允许 ${transit_ip}；SSH ${ssh_specs}。"
 }
 
 cmd_relay_landing() {
     local transit_ip="" landing_ip="" port="" method="" password="" tag="$RELAY_DEFAULT_TAG"
-    local update_binary=0 old_transit_ip="" old_port="" pair_code
+    local update_binary=0 old_transit_ip="" old_port="" pair_code transport="TCP+UDP"
 
     require_root
     require_linux_systemd
@@ -3506,12 +4579,28 @@ cmd_relay_landing() {
                 tag=${2:-}
                 shift 2
                 ;;
+            --tcp-only)
+                set_relay_tcp_only 1
+                shift
+                ;;
+            --udp|--tcp-and-udp)
+                set_relay_tcp_only 0
+                shift
+                ;;
+            --ipv4-only)
+                set_relay_ipv4_only 1
+                shift
+                ;;
+            --dual|--ipv6)
+                set_relay_ipv4_only 0
+                shift
+                ;;
             --update)
                 update_binary=1
                 shift
                 ;;
             --help|-h)
-                printf '%s\n' "用法: xns relay landing [--transit-ip IP] [--port 8388] [--method METHOD] [--password KEY] [--update]"
+                printf '%s\n' "用法: xns relay landing [--transit-ip IP] [--port 8388] [--method METHOD] [--password KEY] [--tcp-only|--udp] [--ipv4-only|--dual] [--update]"
                 return 0
                 ;;
             *)
@@ -3545,7 +4634,8 @@ cmd_relay_landing() {
     is_ipv4 "$landing_ip" || die "落地机 IP 无效：${landing_ip}"
     is_outbound_tag "$tag" || die "Outbound tag 只能包含字母、数字、点、下划线和短横线。"
 
-    log_info "落地配置：${landing_ip}:${port}，来源仅允许 ${transit_ip}"
+    relay_tcp_only && transport="TCP"
+    log_info "落地配置：${landing_ip}:${port}/${transport}，来源仅允许 ${transit_ip}"
 
     ensure_ss2022_landing "$port" "$password" "$method" || die "SS2022 落地服务安装失败。"
     if ((update_binary == 1)); then
@@ -3557,8 +4647,9 @@ cmd_relay_landing() {
         || die "保存落地配置失败。"
 
     log_ok "SS2022 已启动并设置为开机自启。"
-    log_info "云厂商安全组仍需放行：来源 ${transit_ip} -> TCP/UDP ${port}。"
-    pair_code=$(make_relay_pair_code "$landing_ip" "$port" "$method" "$password" "$tag")
+    log_info "云厂商安全组仍需放行：来源 ${transit_ip} -> ${transport} ${port}。"
+    pair_code=$(make_relay_pair_code "$landing_ip" "$port" "$method" "$password" "$tag" \
+        "$(relay_tcp_only && printf '1' || printf '0')")
     log_warn "配对码包含 SS2022 密钥，请只粘贴到自己的中转机，不要公开分享。"
     printf '\n%s\n' '落地配对码（只复制下面一行）：'
     printf '%s\n\n' "$pair_code"
@@ -3598,7 +4689,7 @@ cmd_relay_update() {
 
 cmd_relay_transit() {
     local transit_ip="" landing_ip="" port="" method="" password="" tag="$RELAY_DEFAULT_TAG"
-    local force=0 restart_mode="ask" pair_code="" manual_values=0
+    local force=0 restart_mode="ask" pair_code="" manual_values=0 tcp_mode_explicit=0
 
     require_root
     require_linux_systemd
@@ -3642,6 +4733,16 @@ cmd_relay_transit() {
                 manual_values=1
                 shift 2
                 ;;
+            --tcp-only)
+                set_relay_tcp_only 1
+                tcp_mode_explicit=1
+                shift
+                ;;
+            --udp|--tcp-and-udp)
+                set_relay_tcp_only 0
+                tcp_mode_explicit=1
+                shift
+                ;;
             --force)
                 force=1
                 shift
@@ -3655,7 +4756,7 @@ cmd_relay_transit() {
                 shift
                 ;;
             --help|-h)
-                printf '%s\n' "用法: xns relay transit [--pair CODE] [--landing-ip IP] [--port 8388] [--method METHOD] [--password KEY] [--tag TAG] [--restart|--no-restart]"
+                printf '%s\n' "用法: xns relay transit [--pair CODE] [--landing-ip IP] [--port 8388] [--method METHOD] [--password KEY] [--tag TAG] [--tcp-only|--udp] [--restart|--no-restart]"
                 return 0
                 ;;
             *)
@@ -3674,6 +4775,9 @@ cmd_relay_transit() {
         method=$RELAY_PAIR_METHOD
         password=$RELAY_PAIR_PASSWORD
         tag=$RELAY_PAIR_TAG
+        if ((tcp_mode_explicit == 0)) && [[ -n $RELAY_PAIR_TCP_ONLY ]]; then
+            set_relay_tcp_only "$RELAY_PAIR_TCP_ONLY"
+        fi
     fi
     if [[ -z $landing_ip ]]; then
         prompt_value landing_ip "落地机公网 IPv4" ""
@@ -3766,6 +4870,10 @@ cmd_relay() {
   --port 8388                SS2022 端口
   --method METHOD            AES-128-GCM 或 ChaCha20-Poly1305
   --password KEY             指定现有 SS2022 密钥
+  --tcp-only                 仅 TCP（默认）
+  --udp                      开启 TCP+UDP
+  --ipv4-only                仅 IPv4（默认，关闭系统 IPv6 出站）
+  --dual                     恢复 IPv4 + IPv6
   --update                   同时更新 shadowsocks-rust
 
 中转机常用参数:
@@ -3774,6 +4882,8 @@ cmd_relay() {
   --port 8388                SS2022 端口
   --password KEY             SS2022 密钥
   --tag landing-ss2022       Outbound tag
+  --tcp-only                 面板 outbound 仅启用 TCP（默认）
+  --udp                      面板 outbound 启用 TCP+UDP
   --restart                  输出后立即重启 Xboard-Node
   --no-restart               不重启 Xboard-Node
 EOF
@@ -4016,7 +5126,8 @@ show_menu() {
     printf '  %b18.%b TCP 调优               xns tcp\n' "$GREEN" "$PLAIN"
     printf '  %b19.%b 防火墙 / P2P 防护       xns firewall\n' "$GREEN" "$PLAIN"
     printf '  %b20.%b REALITY 域名检测       xns sni\n' "$GREEN" "$PLAIN"
-    printf '  %b21.%b 退出\n' "$GREEN" "$PLAIN"
+    printf '  %b21.%b IPv4 / 网络出站策略    xns ipv4\n' "$GREEN" "$PLAIN"
+    printf '  %b22.%b 退出\n' "$GREEN" "$PLAIN"
     printf '%s\n' '------------------------------------------------------------'
     show_status_line
     printf '\n'
@@ -4029,7 +5140,7 @@ menu_loop() {
 
     while true; do
         show_menu
-        choice=$(read_line "请输入选择 [1-21]: ")
+        choice=$(read_line "请输入选择 [1-22]: ")
         case "$choice" in
             1) cmd_start ;;
             2) cmd_stop ;;
@@ -4051,8 +5162,9 @@ menu_loop() {
             18) cmd_tcp_tune ;;
             19) cmd_firewall ;;
             20) cmd_sni ;;
-            21|q|Q|exit|quit) exit 0 ;;
-            *) log_warn "请输入正确的数字 [1-21]。" ;;
+            21) cmd_ipv4 ;;
+            22|q|Q|exit|quit) exit 0 ;;
+            *) log_warn "请输入正确的数字 [1-22]。" ;;
         esac
         if [[ -n ${SCRIPT_RELOAD_PATH:-} ]]; then
             log_info "正在重新载入新版本..."
@@ -4085,6 +5197,7 @@ ${SCRIPT_NAME} v${SCRIPT_VERSION}
   xns sni --best              只输出最低延迟域名
   xns firewall                防火墙、端口策略和 P2P 防护
   xns bt                      快捷进入 BT/P2P 防护
+  xns ipv4 status|on|off      查看或切换 IPv4-only 出站策略
   xns update-script           更新管理脚本
 EOF
 }
@@ -4113,6 +5226,7 @@ main() {
         sni|reality) cmd_sni "$@" ;;
         firewall) cmd_firewall "$@" ;;
         bt|p2p) cmd_bt "$@" ;;
+        ipv4|network) cmd_ipv4 "$@" ;;
         1) cmd_start ;;
         2) cmd_stop ;;
         3) cmd_restart ;;
@@ -4133,7 +5247,8 @@ main() {
         18) cmd_tcp_tune "$@" ;;
         19) cmd_firewall "$@" ;;
         20) cmd_sni "$@" ;;
-        21) exit 0 ;;
+        21) cmd_ipv4 "$@" ;;
+        22) exit 0 ;;
         update-script) cmd_update_script ;;
         help|--help|-h) show_usage ;;
         *) show_usage; exit 2 ;;
